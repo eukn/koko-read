@@ -243,3 +243,10 @@ Heavy Android Gradle builds run in the cloud via `.github/workflows/android-buil
 | `GET /books/{book_id}/chapters/{chapter_idx}` | `?model=...&voice=...` *(optional)* | Returns chapter sentences with `sentence_idx`, `paragraph_id`, `is_heading`, `text`, and `duration_ms`. |
 | `GET /audio/{book_id}/{chapter_idx}/{sentence_idx}` | `?model=...&voice=...&speed=1.0` | Streams model-cached `.opus` audio (`audio/ogg`, `X-Audio-Duration-Ms`, `X-Audio-Model`) & pre-generates next 3–5 sentences. |
 | `POST /progress` | JSON `{book_id, chapter_idx, sentence_idx, model?, voice?, speed?}` | Upserts reading/listening progress for a book. |
+
+---
+
+## 6. License
+
+Licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) for full terms and conditions.
+
