@@ -9,7 +9,7 @@ koko-read/
 ├── AGENTS.md                        # Root monorepo rules, network defaults & strict API contract
 ├── README.md                        # End-to-end setup, cloud APK build & daily usage guide
 ├── .github/workflows/
-│   └── android-build.yml            # Cloud APK build pipeline (JDK 17 + Gradle caching)
+│   └── android-build.yml            # Cloud APK build pipeline (JDK 21 + Gradle 9.7.1 + AGP 9.4.1, compileSdk 37)
 ├── server/                          # Python FastAPI + SQLite (WAL) + Multi-Model Kokoro ONNX
 │   ├── AGENTS.md                    # Backend-specific implementation & verification rules
 │   ├── config.py                    # Port 8881, multi-model pairing & speed calibration

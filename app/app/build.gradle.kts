@@ -1,6 +1,8 @@
+import org.jetbrains.kotlin.gradle.dsl.KotlinBaseExtension
+import org.jetbrains.kotlin.gradle.plugin.KotlinBasePlugin
+
 plugins {
     alias(libs.plugins.androidApplication)
-    alias(libs.plugins.kotlinAndroid)
     alias(libs.plugins.composeCompiler)
     alias(libs.plugins.kotlinSerialization)
 }
@@ -8,18 +10,25 @@ plugins {
 val defaultServerUrl = providers.gradleProperty("DEFAULT_SERVER_URL")
     .getOrElse("http://100.77.26.23:8881")
 
-kotlin {
-    jvmToolchain(21)
+plugins.withType<KotlinBasePlugin> {
+    extensions.configure<KotlinBaseExtension> {
+        jvmToolchain(21)
+    }
 }
 
+@Suppress("UnstableApiUsage")
 android {
     namespace = "io.kokoread.app"
-    compileSdk = 36
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 0
+        }
+    }
 
     defaultConfig {
         applicationId = "io.kokoread.app"
         minSdk = 26
-        targetSdk = 36
+        targetSdk = 37
         versionCode = 2
         versionName = "1.1.0"
 
@@ -46,6 +55,9 @@ android {
     }
 
     packaging {
+        jniLibs {
+            excludes += "lib/*/libandroidx.graphics.path.so"
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }

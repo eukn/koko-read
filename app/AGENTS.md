@@ -32,4 +32,6 @@
 ## 5. Build, CI & Debugging Rules
 - **No Heavy Local Gradle Builds:** Do **NOT** run `./gradlew assembleDebug` locally on Fedora unless explicitly requested.
 - **GitHub Actions APK Pipeline:** `.github/workflows/android-build.yml` runs `./gradlew assembleDebug` inside `app/` and uploads `app/app/build/outputs/apk/debug/app-debug.apk`.
+- **Build Toolchain (pinned to Miuix `v0.9.4`):** Gradle `9.7.1`, AGP `9.4.1`, Kotlin `2.4.20`, JDK `21`, `compileSdk = 37` / `targetSdk = 37`. Miuix `0.9.4` and Compose `1.12.0` AAR metadata require `compileSdk >= 37` and AGP `>= 9.1.0`; do not downgrade.
+- **AGP 9 Built-in Kotlin:** Do **NOT** apply `org.jetbrains.kotlin.android` in `:app` (AGP 9.x compiles Kotlin itself). The root `app/build.gradle.kts` declares `org.jetbrains.kotlin.jvm` with `apply false` only to put KGP on the classpath for the Compose/Serialization compiler plugins.
 - **Device Log Inspection:** Inspect connected Android device errors via `adb logcat -d *:E`.
