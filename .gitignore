@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+
+# Server runtime artifacts & models
+server/models/*.onnx
+server/models/*.bin
+server/storage/
+
+# Android / Gradle
+app/.gradle/
+app/build/
+app/.cxx/
+app/local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
