@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 package io.kokoread.app.ui.screens
 
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -44,12 +45,23 @@ import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Add
 import top.yukonga.miuix.kmp.icon.extended.ContactsBook
+import top.yukonga.miuix.kmp.icon.extended.Delete
 import top.yukonga.miuix.kmp.icon.extended.Pause
 import top.yukonga.miuix.kmp.icon.extended.Play
 import top.yukonga.miuix.kmp.icon.extended.Refresh
+import top.yukonga.miuix.kmp.icon.extended.Undo
 import top.yukonga.miuix.kmp.icon.extended.UploadCloud
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.PressFeedbackType
+import java.util.Locale
+import kotlin.math.roundToInt
+
+private val SUPPORTED_DOCUMENT_MIMES = arrayOf(
+    "application/epub+zip",
+    "application/pdf",
+    "application/octet-stream",
+    "*/*",
+)
 
 @Composable
 fun LibraryContent(
@@ -59,16 +71,24 @@ fun LibraryContent(
     onUploadUri: (android.net.Uri) -> Unit,
     onRefresh: () -> Unit,
     onOpenBook: (BookItemDto) -> Unit,
+    onDeleteBook: (BookItemDto) -> Unit,
+    onUndoDelete: () -> Unit,
     onResumeMiniPlayer: () -> Unit,
     onTogglePlayPause: () -> Unit,
 ) {
     val scrollBehavior = MiuixScrollBehavior()
-    val epubPicker = rememberLauncherForActivityResult(
+    val documentPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
             onUploadUri(uri)
         }
+    }
+
+    val extraBottomSpace = when {
+        uiState.activeBook != null && uiState.pendingDeleteBook != null -> 168.dp
+        uiState.activeBook != null || uiState.pendingDeleteBook != null -> 96.dp
+        else -> 24.dp
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -78,16 +98,12 @@ fun LibraryContent(
             scrollBehavior = scrollBehavior,
             actions = {
                 IconButton(
-                    onClick = {
-                        epubPicker.launch(
-                            arrayOf("application/epub+zip", "application/octet-stream", "*/*"),
-                        )
-                    },
+                    onClick = { documentPicker.launch(SUPPORTED_DOCUMENT_MIMES) },
                     enabled = !uiState.isUploadingBook,
                 ) {
                     Icon(
                         imageVector = MiuixIcons.Add,
-                        contentDescription = "Import EPUB",
+                        contentDescription = "Import EPUB or PDF",
                     )
                 }
                 Spacer(modifier = Modifier.width(4.dp))
@@ -112,7 +128,7 @@ fun LibraryContent(
                     start = 16.dp,
                     end = 16.dp,
                     top = 8.dp,
-                    bottom = bottomPadding + if (uiState.activeBook != null) 96.dp else 24.dp,
+                    bottom = bottomPadding + extraBottomSpace,
                 ),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -181,21 +197,13 @@ fun LibraryContent(
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
                                 Text(
-                                    text = "Upload any .epub book to extract chapters, headings, cover art, and stream Kokoro v1.1 Opus narration over Tailscale.",
+                                    text = "Upload any .epub or .pdf document to extract chapters, headings, cover thumbnails, and stream Kokoro v1.1 Opus narration over Tailscale.",
                                     style = MiuixTheme.textStyles.body2,
                                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                 )
                                 Spacer(modifier = Modifier.height(18.dp))
                                 Button(
-                                    onClick = {
-                                        epubPicker.launch(
-                                            arrayOf(
-                                                "application/epub+zip",
-                                                "application/octet-stream",
-                                                "*/*",
-                                            ),
-                                        )
-                                    },
+                                    onClick = { documentPicker.launch(SUPPORTED_DOCUMENT_MIMES) },
                                     colors = ButtonDefaults.buttonColorsPrimary(),
                                 ) {
                                     Icon(
@@ -206,7 +214,7 @@ fun LibraryContent(
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
-                                        text = "Import EPUB Book",
+                                        text = "Import Book (.epub / .pdf)",
                                         color = MiuixTheme.colorScheme.onPrimary,
                                         fontWeight = FontWeight.Medium,
                                     )
@@ -223,62 +231,138 @@ fun LibraryContent(
                             book = book,
                             coverUrl = resolveCoverUrl(book.coverUrl),
                             onClick = { onOpenBook(book) },
+                            onDeleteClick = { onDeleteBook(book) },
                         )
                     }
                 }
             }
 
-            // Floating mini-player dock when a book session is active
-            val activeBook = uiState.activeBook
-            if (activeBook != null) {
-                Card(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .padding(
-                            start = 16.dp,
-                            end = 16.dp,
-                            bottom = bottomPadding + 10.dp,
-                        ),
-                    cornerRadius = 18.dp,
-                    insideMargin = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                    colors = CardDefaults.defaultColors(
-                        color = MiuixTheme.colorScheme.primaryContainer,
+            // Bottom floating stack: 5-second Miuix Undo bar + active Mini-Player dock
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(
+                        start = 16.dp,
+                        end = 16.dp,
+                        bottom = bottomPadding + 10.dp,
                     ),
-                    pressFeedbackType = PressFeedbackType.Sink,
-                    showIndication = true,
-                    onClick = onResumeMiniPlayer,
-                ) {
-                    Row(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                uiState.pendingDeleteBook?.let { deletedBook ->
+                    MiuixUndoDeleteBar(
+                        bookTitle = deletedBook.title,
+                        onUndo = onUndoDelete,
+                    )
+                }
+
+                uiState.activeBook?.let { activeBook ->
+                    Card(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
+                        cornerRadius = 18.dp,
+                        insideMargin = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        colors = CardDefaults.defaultColors(
+                            color = MiuixTheme.colorScheme.primaryContainer,
+                        ),
+                        pressFeedbackType = PressFeedbackType.Sink,
+                        showIndication = true,
+                        onClick = onResumeMiniPlayer,
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = activeBook.title,
-                                style = MiuixTheme.textStyles.subtitle,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = "Ch ${uiState.activeChapterIdx + 1} · Sent ${uiState.activeSentenceIdx + 1} · ${uiState.activeModel} / ${uiState.activeVoice}",
-                                style = MiuixTheme.textStyles.footnote1,
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        IconButton(onClick = onTogglePlayPause) {
-                            Icon(
-                                imageVector = if (uiState.isPlaying) MiuixIcons.Pause else MiuixIcons.Play,
-                                contentDescription = if (uiState.isPlaying) "Pause" else "Play",
-                                tint = MiuixTheme.colorScheme.primary,
-                            )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = activeBook.title,
+                                    style = MiuixTheme.textStyles.subtitle,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val pct = (
+                                    activeBook.overallProgressFraction(
+                                        chapterIdx = uiState.activeChapterIdx,
+                                        sentenceIdx = uiState.activeSentenceIdx,
+                                        countCurrentSentence = true,
+                                    ) * 100f
+                                ).roundToInt()
+                                Text(
+                                    text = "Ch ${uiState.activeChapterIdx + 1} · Sent ${uiState.activeSentenceIdx + 1} · $pct% · ${uiState.activeModel} / ${uiState.activeVoice}",
+                                    style = MiuixTheme.textStyles.footnote1,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            IconButton(onClick = onTogglePlayPause) {
+                                Icon(
+                                    imageVector = if (uiState.isPlaying) MiuixIcons.Pause else MiuixIcons.Play,
+                                    contentDescription = if (uiState.isPlaying) "Pause" else "Play",
+                                    tint = MiuixTheme.colorScheme.primary,
+                                )
+                            }
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MiuixUndoDeleteBar(
+    bookTitle: String,
+    onUndo: () -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        cornerRadius = 16.dp,
+        insideMargin = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+        colors = CardDefaults.defaultColors(
+            color = MiuixTheme.colorScheme.surfaceContainerHighest,
+        ),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Deleted \"$bookTitle\"",
+                    style = MiuixTheme.textStyles.body2,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "Removing from server & cache in 5s…",
+                    style = MiuixTheme.textStyles.footnote1,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(modifier = Modifier.width(10.dp))
+            Button(
+                onClick = onUndo,
+                colors = ButtonDefaults.buttonColorsPrimary(),
+                minHeight = 36.dp,
+                insideMargin = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+            ) {
+                Icon(
+                    imageVector = MiuixIcons.Undo,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                    tint = MiuixTheme.colorScheme.onPrimary,
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Undo",
+                    color = MiuixTheme.colorScheme.onPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                )
             }
         }
     }
@@ -289,13 +373,16 @@ private fun BookLibraryCard(
     book: BookItemDto,
     coverUrl: String?,
     onClick: () -> Unit,
+    onDeleteClick: () -> Unit,
 ) {
-    val chapterProgressFraction = if (book.chapterCount > 0) {
-        ((book.progress.chapterIdx.toFloat() + 0.5f) / book.chapterCount.toFloat())
-            .coerceIn(0.02f, 1.0f)
-    } else {
-        0f
-    }
+    val started = book.progress.chapterIdx > 0 || book.progress.sentenceIdx > 0
+    val bookFraction = book.overallProgressFraction(
+        chapterIdx = book.progress.chapterIdx,
+        sentenceIdx = book.progress.sentenceIdx,
+        countCurrentSentence = started,
+    )
+    val percentLabel = "${(bookFraction * 100f).roundToInt()}%"
+    val formatBadge = book.format.uppercase(Locale.ROOT)
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -335,13 +422,33 @@ private fun BookLibraryCard(
             Spacer(modifier = Modifier.width(14.dp))
 
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = book.title,
-                    style = MiuixTheme.textStyles.title4,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(MiuixTheme.colorScheme.tertiaryContainer)
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = formatBadge,
+                            style = MiuixTheme.textStyles.footnote1,
+                            fontWeight = FontWeight.Bold,
+                            color = MiuixTheme.colorScheme.onTertiaryContainer,
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = book.title,
+                        style = MiuixTheme.textStyles.title4,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
                     text = book.author,
@@ -353,7 +460,7 @@ private fun BookLibraryCard(
                 Spacer(modifier = Modifier.height(8.dp))
                 val modelLabel = book.progress.model?.let { "$it · " }.orEmpty()
                 Text(
-                    text = "Chapter ${book.progress.chapterIdx + 1}/${book.chapterCount} · Sentence ${book.progress.sentenceIdx + 1} · $modelLabel${book.progress.voice}",
+                    text = "Ch ${book.progress.chapterIdx + 1}/${book.chapterCount} · $percentLabel · $modelLabel${book.progress.voice}",
                     style = MiuixTheme.textStyles.footnote1,
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                     maxLines = 1,
@@ -361,8 +468,17 @@ private fun BookLibraryCard(
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 LinearProgressIndicator(
-                    progress = chapterProgressFraction,
+                    progress = bookFraction.coerceIn(if (started) 0.02f else 0f, 1.0f),
                     modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Spacer(modifier = Modifier.width(6.dp))
+            IconButton(onClick = onDeleteClick) {
+                Icon(
+                    imageVector = MiuixIcons.Delete,
+                    contentDescription = "Delete ${book.title}",
+                    tint = MiuixTheme.colorScheme.onSurfaceVariantActions,
                 )
             }
         }

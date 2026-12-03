@@ -1,9 +1,12 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """KokoRead (v1.1) FastAPI application and HTTP endpoints (default port 8881)."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import shutil
 import sys
 import uuid
 from contextlib import asynccontextmanager
@@ -22,7 +25,14 @@ from pydantic import BaseModel, Field
 
 from config import Settings
 from database import Database
-from parsers.epub_parser import EpubParseError, parse_epub
+from parsers import (
+    DocumentParseError,
+    PdfParseError,
+    SUPPORTED_BOOK_EXTENSIONS,
+    detect_image_format,
+    parse_document,
+    render_pdf_page_image,
+)
 from tts.kokoro_engine import (
     InvalidModelError,
     InvalidVoiceError,
@@ -62,10 +72,17 @@ class BookUploadResponse(BaseModel):
     title: str
     author: str
     language: str
+    format: str = "epub"
+    page_count: int | None = None
     cover_url: str | None
     chapter_count: int
     total_sentences: int
     created_at: str
+
+
+class BookDeleteResponse(BaseModel):
+    status: str = "ok"
+    book_id: str
 
 
 class ProgressUpdateRequest(BaseModel):
@@ -136,6 +153,8 @@ def create_app(
             "X-Audio-Duration-Ms",
             "X-Effective-Speed",
             "X-Audio-Cache",
+            "X-PDF-Page-Count",
+            "X-Page-Cache",
         ],
     )
 
@@ -188,31 +207,51 @@ def create_app(
         engine: KokoroTTSEngine = request.app.state.tts_engine
 
         filename = (file.filename or "uploaded.epub").strip()
-        if not filename.lower().endswith(".epub"):
-            raise HTTPException(status_code=400, detail="Uploaded file must have a .epub extension.")
+        ext = Path(filename).suffix.lower()
+        if ext not in SUPPORTED_BOOK_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded file must have a .epub or .pdf extension.",
+            )
 
         raw_bytes = await file.read()
         if not raw_bytes:
-            raise HTTPException(status_code=400, detail="Uploaded EPUB file is empty.")
+            raise HTTPException(status_code=400, detail="Uploaded book file is empty.")
 
         book_id = str(uuid.uuid4())
-        epub_path = cfg.books_dir / f"{book_id}.epub"
-        epub_path.parent.mkdir(parents=True, exist_ok=True)
-        epub_path.write_bytes(raw_bytes)
+        assert cfg.books_dir is not None and cfg.covers_dir is not None
+        doc_path = cfg.books_dir / f"{book_id}{ext}"
+        doc_path.parent.mkdir(parents=True, exist_ok=True)
+        doc_path.write_bytes(raw_bytes)
 
         try:
             parsed = await asyncio.to_thread(
-                parse_epub,
-                epub_path,
+                parse_document,
+                doc_path,
                 fallback_title=Path(filename).stem,
             )
-        except EpubParseError as exc:
-            epub_path.unlink(missing_ok=True)
+        except DocumentParseError as exc:
+            doc_path.unlink(missing_ok=True)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
-            epub_path.unlink(missing_ok=True)
-            logger.exception("Unexpected failure parsing uploaded EPUB %s", filename)
-            raise HTTPException(status_code=400, detail=f"Failed to parse EPUB: {exc}") from exc
+            doc_path.unlink(missing_ok=True)
+            logger.exception("Unexpected failure parsing uploaded document %s", filename)
+            raise HTTPException(
+                status_code=400, detail=f"Failed to parse document: {exc}"
+            ) from exc
+
+        # Persist inline EPUB illustrations into storage/books/{book_id}_assets/
+        if parsed.assets:
+            assets_root = (cfg.books_dir / f"{book_id}_assets").resolve()
+            assets_root.mkdir(parents=True, exist_ok=True)
+            for rel_asset_path, asset_bytes in parsed.assets.items():
+                if not rel_asset_path or not asset_bytes:
+                    continue
+                dest = (assets_root / rel_asset_path).resolve()
+                if not dest.is_relative_to(assets_root):
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(asset_bytes)
 
         cover_path_str: str | None = None
         if parsed.cover_bytes and parsed.cover_ext:
@@ -227,7 +266,9 @@ def create_app(
             title=parsed.title,
             author=parsed.author,
             language=parsed.language,
-            epub_path=str(epub_path),
+            book_format=parsed.source_format,
+            page_count=parsed.page_count,
+            epub_path=str(doc_path),
             cover_path=cover_path_str,
             cover_mime=parsed.cover_mime,
             initial_model=default_model,
@@ -236,11 +277,21 @@ def create_app(
                 {
                     "chapter_idx": ch.chapter_idx,
                     "title": ch.title,
+                    "toc_level": ch.toc_level,
+                    "trailing_images": ch.trailing_images,
                     "sentences": [
                         {
                             "text": s.text,
                             "paragraph_id": s.paragraph_id,
                             "is_heading": s.is_heading,
+                            "heading_level": s.heading_level,
+                            "is_blockquote": s.is_blockquote,
+                            "bold": s.bold,
+                            "italic": s.italic,
+                            "spans": [sp.to_dict() for sp in s.spans],
+                            "image_asset": s.image_asset,
+                            "image_assets": s.image_assets,
+                            "page_num": s.page_num,
                         }
                         for s in ch.sentences
                     ],
@@ -255,6 +306,39 @@ def create_app(
         db: Database = request.app.state.db
         return {"books": db.list_books()}
 
+    @application.delete("/books/{book_id}", response_model=BookDeleteResponse)
+    async def delete_book(book_id: str, request: Request) -> BookDeleteResponse:
+        cfg: Settings = request.app.state.settings
+        db: Database = request.app.state.db
+
+        deleted = await asyncio.to_thread(db.delete_book, book_id)
+        if deleted is None:
+            raise HTTPException(status_code=404, detail="Book not found.")
+
+        def _cleanup_files() -> None:
+            for key in ("epub_path", "cover_path"):
+                raw_path = deleted.get(key)
+                if raw_path:
+                    Path(str(raw_path)).unlink(missing_ok=True)
+            if cfg.books_dir and cfg.books_dir.is_dir():
+                for candidate in cfg.books_dir.glob(f"{book_id}.*"):
+                    if candidate.is_file():
+                        candidate.unlink(missing_ok=True)
+                assets_dir = cfg.books_dir / f"{book_id}_assets"
+                if assets_dir.exists():
+                    shutil.rmtree(assets_dir, ignore_errors=True)
+            if cfg.covers_dir and cfg.covers_dir.is_dir():
+                for candidate in cfg.covers_dir.glob(f"{book_id}.*"):
+                    if candidate.is_file():
+                        candidate.unlink(missing_ok=True)
+            if cfg.cache_dir:
+                book_cache_dir = cfg.cache_dir / book_id
+                if book_cache_dir.exists():
+                    shutil.rmtree(book_cache_dir, ignore_errors=True)
+
+        await asyncio.to_thread(_cleanup_files)
+        return BookDeleteResponse(status="ok", book_id=book_id)
+
     @application.get("/books/{book_id}/cover")
     async def get_book_cover(book_id: str, request: Request) -> FileResponse:
         db: Database = request.app.state.db
@@ -267,6 +351,102 @@ def create_app(
         return FileResponse(
             path=cover_path,
             media_type=book.get("cover_mime") or "image/jpeg",
+        )
+
+    @application.get("/books/{book_id}/assets/{asset_path:path}")
+    async def get_book_asset(
+        book_id: str,
+        asset_path: str,
+        request: Request,
+    ) -> FileResponse:
+        cfg: Settings = request.app.state.settings
+        db: Database = request.app.state.db
+
+        book = db.get_book(book_id)
+        if book is None or cfg.books_dir is None:
+            raise HTTPException(status_code=404, detail="Book not found.")
+
+        cleaned_rel = (asset_path or "").strip().lstrip("/")
+        if not cleaned_rel or ".." in Path(cleaned_rel).parts:
+            raise HTTPException(status_code=400, detail="Invalid asset path.")
+
+        assets_root = (cfg.books_dir / f"{book_id}_assets").resolve()
+        target = (assets_root / cleaned_rel).resolve()
+        if not target.is_relative_to(assets_root):
+            raise HTTPException(status_code=400, detail="Invalid asset path.")
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="Book asset not found.")
+
+        head_bytes = target.read_bytes()[:1024]
+        _ext, mime = detect_image_format(head_bytes, None, target.name)
+        return FileResponse(
+            path=target,
+            media_type=mime,
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    @application.get("/books/{book_id}/pages/{page_num}/render")
+    async def render_book_pdf_page(
+        book_id: str,
+        page_num: int,
+        request: Request,
+        dpi: int = Query(default=160, ge=72, le=300),
+    ) -> FileResponse:
+        cfg: Settings = request.app.state.settings
+        db: Database = request.app.state.db
+
+        book = db.get_book(book_id)
+        if book is None or cfg.cache_dir is None:
+            raise HTTPException(status_code=404, detail="Book not found.")
+
+        doc_path = Path(str(book.get("epub_path") or ""))
+        fmt = str(book.get("format") or "").lower() or (
+            "pdf" if doc_path.suffix.lower() == ".pdf" else "epub"
+        )
+        if fmt != "pdf":
+            raise HTTPException(
+                status_code=400,
+                detail="Original page rendering is only supported for PDF books.",
+            )
+
+        known_page_count = book.get("page_count")
+        if page_num < 1 or (known_page_count is not None and page_num > int(known_page_count)):
+            raise HTTPException(status_code=404, detail="PDF page number out of range.")
+        if not doc_path.is_file():
+            raise HTTPException(status_code=404, detail="Source PDF file missing on disk.")
+
+        pages_cache_dir = cfg.cache_dir / book_id / "pages"
+        cached_png = pages_cache_dir / f"page_{page_num}_dpi{dpi}.png"
+
+        if cached_png.is_file():
+            headers = {"X-Page-Cache": "HIT", "Cache-Control": "public, max-age=86400"}
+            if known_page_count is not None:
+                headers["X-PDF-Page-Count"] = str(int(known_page_count))
+            return FileResponse(path=cached_png, media_type="image/png", headers=headers)
+
+        def _render_and_cache() -> int:
+            pages_cache_dir.mkdir(parents=True, exist_ok=True)
+            png_bytes, total_pages = render_pdf_page_image(doc_path, page_num=page_num, dpi=dpi)
+            tmp_file = pages_cache_dir / f".tmp_{uuid.uuid4().hex}.png"
+            tmp_file.write_bytes(png_bytes)
+            os.replace(tmp_file, cached_png)
+            return total_pages
+
+        try:
+            total_pages = await asyncio.to_thread(_render_and_cache)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PdfParseError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return FileResponse(
+            path=cached_png,
+            media_type="image/png",
+            headers={
+                "X-Page-Cache": "MISS",
+                "X-PDF-Page-Count": str(total_pages),
+                "Cache-Control": "public, max-age=86400",
+            },
         )
 
     @application.get("/books/{book_id}/chapters/{chapter_idx}")

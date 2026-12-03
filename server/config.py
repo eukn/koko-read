@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Central configuration, multi-model discovery, and speed calibration for KokoRead."""
 
 from __future__ import annotations

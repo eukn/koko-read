@@ -1,7 +1,9 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """SQLite (WAL) database schema and persistence layer for KokoRead."""
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -22,6 +24,8 @@ CREATE TABLE IF NOT EXISTS books (
     title TEXT NOT NULL,
     author TEXT NOT NULL DEFAULT 'Unknown Author',
     language TEXT NOT NULL DEFAULT 'en',
+    format TEXT NOT NULL DEFAULT 'epub',
+    page_count INTEGER,
     epub_path TEXT NOT NULL,
     cover_path TEXT,
     cover_mime TEXT,
@@ -35,6 +39,8 @@ CREATE TABLE IF NOT EXISTS chapters (
     book_id TEXT NOT NULL,
     chapter_idx INTEGER NOT NULL,
     title TEXT NOT NULL,
+    toc_level INTEGER NOT NULL DEFAULT 0,
+    trailing_images_json TEXT,
     sentence_count INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (book_id) REFERENCES books(book_id) ON DELETE CASCADE,
     UNIQUE (book_id, chapter_idx)
@@ -47,6 +53,14 @@ CREATE TABLE IF NOT EXISTS sentences (
     sentence_idx INTEGER NOT NULL,
     paragraph_id INTEGER NOT NULL DEFAULT 0,
     is_heading INTEGER NOT NULL DEFAULT 0,
+    heading_level INTEGER,
+    is_blockquote INTEGER NOT NULL DEFAULT 0,
+    is_bold INTEGER NOT NULL DEFAULT 0,
+    is_italic INTEGER NOT NULL DEFAULT 0,
+    spans_json TEXT,
+    image_asset TEXT,
+    image_assets_json TEXT,
+    page_num INTEGER,
     text TEXT NOT NULL,
     duration_ms INTEGER,
     FOREIGN KEY (book_id) REFERENCES books(book_id) ON DELETE CASCADE,
@@ -84,6 +98,16 @@ CREATE INDEX IF NOT EXISTS idx_sentences_lookup ON sentences(book_id, chapter_id
 """
 
 
+def _decode_json_list(raw: Any) -> list[Any]:
+    if not raw or not isinstance(raw, str):
+        return []
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, list) else []
+    except Exception:
+        return []
+
+
 class Database:
     """Thread-safe SQLite database wrapper configured in WAL journal mode."""
 
@@ -119,7 +143,6 @@ class Database:
     def init_db(self) -> None:
         """Initialize WAL mode, create tables, and migrate legacy columns if needed."""
         with self.connect() as conn:
-            # Check if legacy audio_cache lacks model_id; rebuild cache metadata table if so.
             cache_cols = {
                 str(row["name"])
                 for row in conn.execute("PRAGMA table_info(audio_cache);").fetchall()
@@ -129,6 +152,31 @@ class Database:
 
             conn.executescript(SCHEMA_SQL)
             conn.execute("PRAGMA journal_mode=WAL;")
+
+            book_cols = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(books);").fetchall()
+            }
+            if "format" not in book_cols:
+                conn.execute(
+                    "ALTER TABLE books ADD COLUMN format TEXT NOT NULL DEFAULT 'epub';"
+                )
+                conn.execute(
+                    "UPDATE books SET format = 'pdf' WHERE lower(epub_path) LIKE '%.pdf';"
+                )
+            if "page_count" not in book_cols:
+                conn.execute("ALTER TABLE books ADD COLUMN page_count INTEGER;")
+
+            chapter_cols = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(chapters);").fetchall()
+            }
+            if "toc_level" not in chapter_cols:
+                conn.execute(
+                    "ALTER TABLE chapters ADD COLUMN toc_level INTEGER NOT NULL DEFAULT 0;"
+                )
+            if "trailing_images_json" not in chapter_cols:
+                conn.execute("ALTER TABLE chapters ADD COLUMN trailing_images_json TEXT;")
 
             sentence_cols = {
                 str(row["name"])
@@ -142,6 +190,31 @@ class Database:
                 conn.execute(
                     "ALTER TABLE sentences ADD COLUMN is_heading INTEGER NOT NULL DEFAULT 0;"
                 )
+            if "heading_level" not in sentence_cols:
+                conn.execute("ALTER TABLE sentences ADD COLUMN heading_level INTEGER;")
+                conn.execute(
+                    "UPDATE sentences SET heading_level = 1 WHERE is_heading = 1 AND heading_level IS NULL;"
+                )
+            if "is_blockquote" not in sentence_cols:
+                conn.execute(
+                    "ALTER TABLE sentences ADD COLUMN is_blockquote INTEGER NOT NULL DEFAULT 0;"
+                )
+            if "is_bold" not in sentence_cols:
+                conn.execute(
+                    "ALTER TABLE sentences ADD COLUMN is_bold INTEGER NOT NULL DEFAULT 0;"
+                )
+            if "is_italic" not in sentence_cols:
+                conn.execute(
+                    "ALTER TABLE sentences ADD COLUMN is_italic INTEGER NOT NULL DEFAULT 0;"
+                )
+            if "spans_json" not in sentence_cols:
+                conn.execute("ALTER TABLE sentences ADD COLUMN spans_json TEXT;")
+            if "image_asset" not in sentence_cols:
+                conn.execute("ALTER TABLE sentences ADD COLUMN image_asset TEXT;")
+            if "image_assets_json" not in sentence_cols:
+                conn.execute("ALTER TABLE sentences ADD COLUMN image_assets_json TEXT;")
+            if "page_num" not in sentence_cols:
+                conn.execute("ALTER TABLE sentences ADD COLUMN page_num INTEGER;")
 
             progress_cols = {
                 str(row["name"])
@@ -167,29 +240,38 @@ class Database:
         cover_path: str | None,
         cover_mime: str | None,
         chapters: list[dict[str, Any]],
+        book_format: str | None = None,
+        page_count: int | None = None,
         initial_model: str | None = None,
         initial_voice: str | None = None,
     ) -> dict[str, Any]:
-        """Insert a parsed book, its chapters, sentences, and initial progress."""
+        """Insert a parsed book, its chapters, rich sentences, and initial progress."""
         now = utc_now_iso()
         chapter_count = len(chapters)
         total_sentences = sum(len(ch["sentences"]) for ch in chapters)
         model_to_save = initial_model if initial_model is not None else self.default_model
         voice_to_save = initial_voice or self.default_voice
+        resolved_format = (
+            book_format.lower().strip()
+            if book_format
+            else ("pdf" if str(epub_path).lower().endswith(".pdf") else "epub")
+        )
 
         with self.connect() as conn:
             conn.execute(
                 """
                 INSERT INTO books (
-                    book_id, title, author, language, epub_path,
+                    book_id, title, author, language, format, page_count, epub_path,
                     cover_path, cover_mime, chapter_count, total_sentences, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     book_id,
                     title,
                     author,
                     language,
+                    resolved_format,
+                    page_count,
                     epub_path,
                     cover_path,
                     cover_mime,
@@ -202,34 +284,95 @@ class Database:
             for ch in chapters:
                 chapter_idx = int(ch["chapter_idx"])
                 ch_title = str(ch["title"])
+                toc_level = int(ch.get("toc_level", 0) or 0)
+                trailing_imgs = ch.get("trailing_images") or []
+                trailing_imgs_json = json.dumps(trailing_imgs) if trailing_imgs else None
                 raw_sentences: list[Any] = ch["sentences"]
                 conn.execute(
                     """
-                    INSERT INTO chapters (book_id, chapter_idx, title, sentence_count)
-                    VALUES (?, ?, ?, ?)
+                    INSERT INTO chapters (
+                        book_id, chapter_idx, title, toc_level, trailing_images_json, sentence_count
+                    ) VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    (book_id, chapter_idx, ch_title, len(raw_sentences)),
+                    (
+                        book_id,
+                        chapter_idx,
+                        ch_title,
+                        toc_level,
+                        trailing_imgs_json,
+                        len(raw_sentences),
+                    ),
                 )
 
-                rows_to_insert: list[tuple[str, int, int, int, int, str]] = []
+                rows_to_insert: list[tuple[Any, ...]] = []
                 for s_idx, item in enumerate(raw_sentences):
                     if isinstance(item, dict):
                         s_text = str(item["text"])
                         paragraph_id = int(item.get("paragraph_id", s_idx))
-                        is_heading = 1 if bool(item.get("is_heading", False)) else 0
+                        raw_hl = item.get("heading_level")
+                        is_heading_bool = bool(item.get("is_heading", False)) or (raw_hl is not None)
+                        is_heading = 1 if is_heading_bool else 0
+                        if raw_hl is not None:
+                            heading_level: int | None = int(raw_hl)
+                        elif is_heading_bool:
+                            heading_level = 1
+                        else:
+                            heading_level = None
+
+                        is_blockquote = 1 if bool(item.get("is_blockquote", False)) else 0
+                        raw_spans = item.get("spans") or []
+                        spans_json = json.dumps(raw_spans) if raw_spans else None
+                        is_bold = 1 if (bool(item.get("bold", False)) or is_heading_bool) else 0
+                        is_italic = 1 if bool(item.get("italic", False)) else 0
+
+                        raw_img_list: list[str] = list(item.get("image_assets") or [])
+                        single_img = item.get("image_asset")
+                        if single_img and single_img not in raw_img_list:
+                            raw_img_list.insert(0, str(single_img))
+                        primary_img = raw_img_list[0] if raw_img_list else None
+                        img_assets_json = json.dumps(raw_img_list) if raw_img_list else None
+
+                        raw_pnum = item.get("page_num")
+                        page_num = int(raw_pnum) if raw_pnum is not None else None
                     else:
                         s_text = str(item)
                         paragraph_id = s_idx
                         is_heading = 0
+                        heading_level = None
+                        is_blockquote = 0
+                        is_bold = 0
+                        is_italic = 0
+                        spans_json = None
+                        primary_img = None
+                        img_assets_json = None
+                        page_num = None
+
                     rows_to_insert.append(
-                        (book_id, chapter_idx, s_idx, paragraph_id, is_heading, s_text)
+                        (
+                            book_id,
+                            chapter_idx,
+                            s_idx,
+                            paragraph_id,
+                            is_heading,
+                            heading_level,
+                            is_blockquote,
+                            is_bold,
+                            is_italic,
+                            spans_json,
+                            primary_img,
+                            img_assets_json,
+                            page_num,
+                            s_text,
+                        )
                     )
 
                 conn.executemany(
                     """
                     INSERT INTO sentences (
-                        book_id, chapter_idx, sentence_idx, paragraph_id, is_heading, text, duration_ms
-                    ) VALUES (?, ?, ?, ?, ?, ?, NULL)
+                        book_id, chapter_idx, sentence_idx, paragraph_id,
+                        is_heading, heading_level, is_blockquote, is_bold, is_italic,
+                        spans_json, image_asset, image_assets_json, page_num, text, duration_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                     """,
                     rows_to_insert,
                 )
@@ -247,11 +390,35 @@ class Database:
             "title": title,
             "author": author,
             "language": language,
+            "format": resolved_format,
+            "page_count": page_count,
             "cover_url": f"/books/{book_id}/cover" if cover_path else None,
             "chapter_count": chapter_count,
             "total_sentences": total_sentences,
             "created_at": now,
         }
+
+    def delete_book(self, book_id: str) -> dict[str, Any] | None:
+        """Delete a book and all dependent SQLite rows; returns deleted row metadata or None."""
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT book_id, title, author, format, page_count, epub_path, cover_path
+                FROM books
+                WHERE book_id = ?
+                """,
+                (book_id,),
+            ).fetchone()
+            if row is None:
+                return None
+
+            deleted_info = dict(row)
+            conn.execute("DELETE FROM audio_cache WHERE book_id = ?", (book_id,))
+            conn.execute("DELETE FROM progress WHERE book_id = ?", (book_id,))
+            conn.execute("DELETE FROM sentences WHERE book_id = ?", (book_id,))
+            conn.execute("DELETE FROM chapters WHERE book_id = ?", (book_id,))
+            conn.execute("DELETE FROM books WHERE book_id = ?", (book_id,))
+            return deleted_info
 
     def list_books(self) -> list[dict[str, Any]]:
         """Return all books with chapter summaries and latest reading progress."""
@@ -259,8 +426,8 @@ class Database:
             book_rows = conn.execute(
                 """
                 SELECT
-                    b.book_id, b.title, b.author, b.language, b.cover_path,
-                    b.chapter_count, b.total_sentences, b.created_at,
+                    b.book_id, b.title, b.author, b.language, b.format, b.page_count,
+                    b.epub_path, b.cover_path, b.chapter_count, b.total_sentences, b.created_at,
                     p.chapter_idx AS prog_chapter_idx,
                     p.sentence_idx AS prog_sentence_idx,
                     p.model AS prog_model,
@@ -275,7 +442,7 @@ class Database:
 
             chapter_rows = conn.execute(
                 """
-                SELECT book_id, chapter_idx, title, sentence_count
+                SELECT book_id, chapter_idx, title, toc_level, sentence_count
                 FROM chapters
                 ORDER BY book_id, chapter_idx ASC
                 """
@@ -287,6 +454,7 @@ class Database:
                 {
                     "chapter_idx": ch["chapter_idx"],
                     "title": ch["title"],
+                    "toc_level": int(ch["toc_level"] or 0),
                     "sentence_count": ch["sentence_count"],
                 }
             )
@@ -294,12 +462,17 @@ class Database:
         results: list[dict[str, Any]] = []
         for row in book_rows:
             book_id = row["book_id"]
+            fmt = row["format"] or (
+                "pdf" if str(row["epub_path"]).lower().endswith(".pdf") else "epub"
+            )
             results.append(
                 {
                     "book_id": book_id,
                     "title": row["title"],
                     "author": row["author"],
                     "language": row["language"],
+                    "format": fmt,
+                    "page_count": int(row["page_count"]) if row["page_count"] is not None else None,
                     "cover_url": f"/books/{book_id}/cover" if row["cover_path"] else None,
                     "chapter_count": row["chapter_count"],
                     "total_sentences": row["total_sentences"],
@@ -336,6 +509,33 @@ class Database:
                 return None
             return dict(row)
 
+    @staticmethod
+    def _row_to_sentence_dict(r: sqlite3.Row) -> dict[str, Any]:
+        is_h = bool(r["is_heading"])
+        img_primary = r["image_asset"]
+        img_list = _decode_json_list(r["image_assets_json"])
+        if not img_list and img_primary:
+            img_list = [str(img_primary)]
+        return {
+            "sentence_idx": int(r["sentence_idx"]),
+            "paragraph_id": int(r["paragraph_id"]),
+            "is_heading": is_h,
+            "heading_level": (
+                int(r["heading_level"])
+                if r["heading_level"] is not None
+                else (1 if is_h else None)
+            ),
+            "is_blockquote": bool(r["is_blockquote"]),
+            "bold": bool(r["is_bold"]) or is_h,
+            "italic": bool(r["is_italic"]),
+            "spans": _decode_json_list(r["spans_json"]),
+            "image_asset": img_primary,
+            "image_assets": img_list,
+            "page_num": int(r["page_num"]) if r["page_num"] is not None else None,
+            "text": r["text"],
+            "duration_ms": r["duration_ms"],
+        }
+
     def get_chapter(
         self,
         book_id: str,
@@ -343,11 +543,11 @@ class Database:
         voice: str | None = None,
         model_id: str | None = None,
     ) -> dict[str, Any] | None:
-        """Fetch chapter metadata and ordered sentences with paragraph_id, is_heading, and duration_ms."""
+        """Fetch chapter metadata and ordered rich sentences with formatting, assets, and page_num."""
         with self.connect() as conn:
             ch_row = conn.execute(
                 """
-                SELECT book_id, chapter_idx, title, sentence_count
+                SELECT book_id, chapter_idx, title, toc_level, trailing_images_json, sentence_count
                 FROM chapters
                 WHERE book_id = ? AND chapter_idx = ?
                 """,
@@ -363,6 +563,14 @@ class Database:
                         s.sentence_idx,
                         s.paragraph_id,
                         s.is_heading,
+                        s.heading_level,
+                        s.is_blockquote,
+                        s.is_bold,
+                        s.is_italic,
+                        s.spans_json,
+                        s.image_asset,
+                        s.image_assets_json,
+                        s.page_num,
                         s.text,
                         COALESCE(ac.duration_ms, s.duration_ms) AS duration_ms
                     FROM sentences s
@@ -384,6 +592,14 @@ class Database:
                         s.sentence_idx,
                         s.paragraph_id,
                         s.is_heading,
+                        s.heading_level,
+                        s.is_blockquote,
+                        s.is_bold,
+                        s.is_italic,
+                        s.spans_json,
+                        s.image_asset,
+                        s.image_assets_json,
+                        s.page_num,
                         s.text,
                         COALESCE(
                             (
@@ -407,7 +623,10 @@ class Database:
             else:
                 s_rows = conn.execute(
                     """
-                    SELECT sentence_idx, paragraph_id, is_heading, text, duration_ms
+                    SELECT
+                        sentence_idx, paragraph_id, is_heading, heading_level,
+                        is_blockquote, is_bold, is_italic, spans_json,
+                        image_asset, image_assets_json, page_num, text, duration_ms
                     FROM sentences
                     WHERE book_id = ? AND chapter_idx = ?
                     ORDER BY sentence_idx ASC
@@ -419,17 +638,10 @@ class Database:
             "book_id": ch_row["book_id"],
             "chapter_idx": ch_row["chapter_idx"],
             "title": ch_row["title"],
+            "toc_level": int(ch_row["toc_level"] or 0),
+            "trailing_images": _decode_json_list(ch_row["trailing_images_json"]),
             "sentence_count": ch_row["sentence_count"],
-            "sentences": [
-                {
-                    "sentence_idx": int(r["sentence_idx"]),
-                    "paragraph_id": int(r["paragraph_id"]),
-                    "is_heading": bool(r["is_heading"]),
-                    "text": r["text"],
-                    "duration_ms": r["duration_ms"],
-                }
-                for r in s_rows
-            ],
+            "sentences": [self._row_to_sentence_dict(r) for r in s_rows],
         }
 
     def get_sentence(
@@ -439,7 +651,10 @@ class Database:
         with self.connect() as conn:
             row = conn.execute(
                 """
-                SELECT book_id, chapter_idx, sentence_idx, paragraph_id, is_heading, text, duration_ms
+                SELECT
+                    book_id, chapter_idx, sentence_idx, paragraph_id,
+                    is_heading, heading_level, is_blockquote, is_bold, is_italic,
+                    spans_json, image_asset, image_assets_json, page_num, text, duration_ms
                 FROM sentences
                 WHERE book_id = ? AND chapter_idx = ? AND sentence_idx = ?
                 """,
@@ -447,8 +662,9 @@ class Database:
             ).fetchone()
             if row is None:
                 return None
-            result = dict(row)
-            result["is_heading"] = bool(result["is_heading"])
+            result = self._row_to_sentence_dict(row)
+            result["book_id"] = row["book_id"]
+            result["chapter_idx"] = int(row["chapter_idx"])
             return result
 
     def get_sentences_range(
@@ -460,7 +676,8 @@ class Database:
         with self.connect() as conn:
             rows = conn.execute(
                 """
-                SELECT book_id, chapter_idx, sentence_idx, paragraph_id, is_heading, text, duration_ms
+                SELECT book_id, chapter_idx, sentence_idx, paragraph_id,
+                       is_heading, heading_level, page_num, text, duration_ms
                 FROM sentences
                 WHERE book_id = ? AND chapter_idx = ? AND sentence_idx >= ?
                 ORDER BY sentence_idx ASC

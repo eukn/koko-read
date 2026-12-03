@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 package io.kokoread.app
 
 import android.os.Bundle
@@ -50,7 +51,10 @@ private fun KokoReadRoot(vm: MainViewModel = viewModel()) {
         ReaderScreen(
             uiState = uiState,
             settings = settings,
+            resolveBookAssetUrl = vm::resolveBookAssetUrl,
+            resolvePdfPageRenderUrl = vm::resolvePdfPageRenderUrl,
             onBack = vm::closeReaderScreen,
+            onDeleteBook = vm::requestDeleteBook,
             onSentenceTap = { idx -> vm.jumpToSentence(idx, autoPlay = true) },
             onTogglePlayPause = vm::togglePlayPause,
             onStepSentence = vm::stepSentence,
@@ -64,6 +68,10 @@ private fun KokoReadRoot(vm: MainViewModel = viewModel()) {
             onSelectVoice = vm::selectVoiceForActiveBook,
             onSpeedChange = vm::updatePlaybackSpeed,
             onFontSizeChange = vm::updateReaderFontSize,
+            onLineHeightChange = vm::updateReaderLineHeight,
+            onParagraphSpacingChange = vm::updateReaderParagraphSpacing,
+            onThemeModeChange = vm::updateReaderThemeMode,
+            onResetAppearanceDefaults = vm::resetReaderAppearanceDefaults,
             onAmbientTrackChange = vm::updateAmbientTrack,
             onAmbientVolumeChange = vm::updateAmbientVolume,
         )
@@ -97,9 +105,11 @@ private fun KokoReadRoot(vm: MainViewModel = viewModel()) {
                             uiState = uiState,
                             bottomPadding = paddingValues.calculateBottomPadding(),
                             resolveCoverUrl = vm::resolveCoverUrl,
-                            onUploadUri = vm::uploadEpubUri,
+                            onUploadUri = vm::uploadBookUri,
                             onRefresh = vm::refreshLibrary,
                             onOpenBook = { book -> vm.openBook(book, autoPlay = false) },
+                            onDeleteBook = vm::requestDeleteBook,
+                            onUndoDelete = vm::undoPendingDelete,
                             onResumeMiniPlayer = vm::openReaderScreen,
                             onTogglePlayPause = vm::togglePlayPause,
                         )

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 package io.kokoread.app.ui
 
 import android.app.Application
@@ -23,9 +24,13 @@ import io.kokoread.app.data.ModelInfoDto
 import io.kokoread.app.data.ProgressSyncRequest
 import io.kokoread.app.data.normalizeServerUrl
 import io.kokoread.app.player.AmbientTrack
+import io.kokoread.app.player.MediaCacheSingleton
 import io.kokoread.app.player.PlaybackService
+import io.kokoread.app.ui.theme.ReaderThemeMode
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -43,6 +48,8 @@ enum class MainTab {
     LIBRARY,
     SETTINGS,
 }
+
+const val UNDO_DELETE_TIMEOUT_MS = 5_000L
 
 private val DEFAULT_FALLBACK_VOICES = listOf(
     "af_maple",
@@ -84,6 +91,7 @@ data class KokoUiState(
     val isBuffering: Boolean = false,
     val currentPositionMs: Long = 0L,
     val currentDurationMs: Long = 0L,
+    val pendingDeleteBook: BookItemDto? = null,
 ) {
     fun voicesForModel(modelId: String?): List<String> {
         if (!modelId.isNullOrBlank()) {
@@ -110,11 +118,23 @@ data class KokoUiState(
     }
 }
 
+private data class PendingDeleteSession(
+    val book: BookItemDto,
+    val originalIndex: Int,
+    val wasActiveBook: Boolean,
+    val previousChapter: ChapterDetailDto?,
+    val previousChapterIdx: Int,
+    val previousSentenceIdx: Int,
+    val previousModel: String,
+    val previousVoice: String,
+)
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val kokoApp: KokoReadApp = application as KokoReadApp
     private val api = kokoApp.api
     private val settingsRepo = kokoApp.settingsRepository
+    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     val settingsState: StateFlow<AppSettings> = settingsRepo.settingsFlow.stateIn(
         scope = viewModelScope,
@@ -129,6 +149,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var mediaController: MediaController? = null
     private var karaokeTickerJob: Job? = null
     private var chapterLoadJob: Job? = null
+    private var pendingDeleteSession: PendingDeleteSession? = null
+    private var pendingDeleteJob: Job? = null
 
     private var loadedPlaylistSignature: String? = null
 
@@ -166,7 +188,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             val controller = mediaController ?: return
             val idx = controller.currentMediaItemIndex
-            if (idx >= 0) {
+            if (idx >= 0 && _uiState.value.activeBook != null) {
                 _uiState.update {
                     it.copy(
                         activeSentenceIdx = idx,
@@ -312,13 +334,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         api.fetchBooks(serverUrl)
-            .onSuccess { books ->
+            .onSuccess { fetchedBooks ->
                 _uiState.update { state ->
+                    val hiddenId = pendingDeleteSession?.book?.bookId
+                    val visibleBooks = if (hiddenId != null) {
+                        fetchedBooks.filterNot { it.bookId == hiddenId }
+                    } else {
+                        fetchedBooks
+                    }
                     val updatedActive = state.activeBook?.let { current ->
-                        books.firstOrNull { it.bookId == current.bookId } ?: current
+                        visibleBooks.firstOrNull { it.bookId == current.bookId }
                     }
                     state.copy(
-                        books = books,
+                        books = visibleBooks,
                         activeBook = updatedActive,
                         isLoadingLibrary = false,
                     )
@@ -334,20 +362,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
     }
 
-    fun uploadEpubUri(uri: Uri) {
+    fun uploadBookUri(uri: Uri) {
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isUploadingBook = true,
                     errorMessage = null,
-                    statusMessage = "Reading & uploading EPUB…",
+                    statusMessage = "Reading & uploading book (.epub / .pdf)…",
                 )
             }
 
             val fileReadResult = withContext(Dispatchers.IO) {
                 runCatching {
                     val resolver = kokoApp.contentResolver
-                    var displayName = "book.epub"
+                    var displayName = ""
                     resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
                         ?.use { cursor ->
                             if (cursor.moveToFirst()) {
@@ -360,6 +388,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                             }
                         }
+                    if (displayName.isBlank()) {
+                        val mime = resolver.getType(uri)?.lowercase(Locale.ROOT).orEmpty()
+                        displayName = if ("pdf" in mime) "document.pdf" else "book.epub"
+                    }
                     val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
                         ?: error("Unable to open selected file stream.")
                     displayName to bytes
@@ -371,7 +403,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         isUploadingBook = false,
                         statusMessage = null,
-                        errorMessage = "Failed to read EPUB file: ${err.message}",
+                        errorMessage = "Failed to read selected file: ${err.message}",
                     )
                 }
                 return@launch
@@ -379,12 +411,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             val (fileName, bytes) = fileReadResult.getOrThrow()
             val baseUrl = settingsState.value.serverUrl
-            api.uploadEpub(baseUrl, fileName, bytes)
+            api.uploadBook(baseUrl, fileName, bytes)
                 .onSuccess { uploaded ->
+                    val fmtBadge = uploaded.format.uppercase(Locale.ROOT)
                     _uiState.update {
                         it.copy(
                             isUploadingBook = false,
-                            statusMessage = "Imported \"${uploaded.title}\" (${uploaded.chapterCount} chapters)",
+                            statusMessage = "Imported $fmtBadge \"${uploaded.title}\" (${uploaded.chapterCount} chapters)",
                         )
                     }
                     refreshServerModelsVoicesAndLibrary(baseUrl)
@@ -394,11 +427,149 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         it.copy(
                             isUploadingBook = false,
                             statusMessage = null,
-                            errorMessage = err.message ?: "EPUB upload failed.",
+                            errorMessage = err.message ?: "Book upload failed.",
                         )
                     }
                 }
         }
+    }
+
+    fun uploadEpubUri(uri: Uri) = uploadBookUri(uri)
+
+    /**
+     * Optimistic delete with 5-second Miuix Undo bar:
+     * 1. Stops narration immediately if [book] is currently loaded.
+     * 2. Navigates out of ReaderScreen back to LibraryScreen and hides [book] from the list.
+     * 3. Starts a 5-second coroutine countdown before calling `DELETE /books/{book_id}` & evicting Media3 cache.
+     */
+    fun requestDeleteBook(book: BookItemDto) {
+        // If another book was already awaiting deletion, finalize that deletion immediately.
+        pendingDeleteSession?.let { previous ->
+            if (previous.book.bookId != book.bookId) {
+                pendingDeleteJob?.cancel()
+                pendingDeleteJob = null
+                pendingDeleteSession = null
+                val previousBook = previous.book
+                viewModelScope.launch {
+                    commitServerAndCacheDelete(previousBook, restoreOnError = false)
+                }
+            } else {
+                return
+            }
+        }
+
+        val snapshot = _uiState.value
+        val wasActive = snapshot.activeBook?.bookId == book.bookId
+        val originalIdx = snapshot.books.indexOfFirst { it.bookId == book.bookId }.coerceAtLeast(0)
+
+        if (wasActive) {
+            stopKaraokePositionTicker()
+            chapterLoadJob?.cancel()
+            chapterLoadJob = null
+            loadedPlaylistSignature = null
+            mediaController?.let { controller ->
+                controller.pause()
+                controller.stop()
+                controller.clearMediaItems()
+            }
+        }
+
+        val session = PendingDeleteSession(
+            book = book,
+            originalIndex = originalIdx,
+            wasActiveBook = wasActive,
+            previousChapter = if (wasActive) snapshot.activeChapter else null,
+            previousChapterIdx = snapshot.activeChapterIdx,
+            previousSentenceIdx = snapshot.activeSentenceIdx,
+            previousModel = snapshot.activeModel,
+            previousVoice = snapshot.activeVoice,
+        )
+        pendingDeleteSession = session
+
+        _uiState.update { state ->
+            state.copy(
+                books = state.books.filterNot { it.bookId == book.bookId },
+                isReaderVisible = if (wasActive) false else state.isReaderVisible,
+                selectedTab = if (wasActive) MainTab.LIBRARY else state.selectedTab,
+                activeBook = if (wasActive) null else state.activeBook,
+                activeChapter = if (wasActive) null else state.activeChapter,
+                isLoadingChapter = if (wasActive) false else state.isLoadingChapter,
+                isPlaying = if (wasActive) false else state.isPlaying,
+                isBuffering = if (wasActive) false else state.isBuffering,
+                currentPositionMs = if (wasActive) 0L else state.currentPositionMs,
+                currentDurationMs = if (wasActive) 0L else state.currentDurationMs,
+                pendingDeleteBook = book,
+                errorMessage = null,
+            )
+        }
+
+        pendingDeleteJob?.cancel()
+        pendingDeleteJob = viewModelScope.launch {
+            delay(UNDO_DELETE_TIMEOUT_MS)
+            val confirmed = pendingDeleteSession
+            if (confirmed != null && confirmed.book.bookId == book.bookId) {
+                pendingDeleteSession = null
+                pendingDeleteJob = null
+                _uiState.update { current ->
+                    if (current.pendingDeleteBook?.bookId == book.bookId) {
+                        current.copy(pendingDeleteBook = null)
+                    } else {
+                        current
+                    }
+                }
+                commitServerAndCacheDelete(confirmed.book, restoreOnError = true, fallbackIndex = confirmed.originalIndex)
+            }
+        }
+    }
+
+    fun undoPendingDelete() {
+        val session = pendingDeleteSession ?: return
+        pendingDeleteJob?.cancel()
+        pendingDeleteJob = null
+        pendingDeleteSession = null
+
+        _uiState.update { state ->
+            val currentList = state.books.filterNot { it.bookId == session.book.bookId }.toMutableList()
+            val insertAt = session.originalIndex.coerceIn(0, currentList.size)
+            currentList.add(insertAt, session.book)
+
+            val shouldRestoreActive = session.wasActiveBook && state.activeBook == null
+            state.copy(
+                books = currentList,
+                pendingDeleteBook = null,
+                activeBook = if (shouldRestoreActive) session.book else state.activeBook,
+                activeChapter = if (shouldRestoreActive) session.previousChapter else state.activeChapter,
+                activeChapterIdx = if (shouldRestoreActive) session.previousChapterIdx else state.activeChapterIdx,
+                activeSentenceIdx = if (shouldRestoreActive) session.previousSentenceIdx else state.activeSentenceIdx,
+                activeModel = if (shouldRestoreActive) session.previousModel else state.activeModel,
+                activeVoice = if (shouldRestoreActive) session.previousVoice else state.activeVoice,
+            )
+        }
+    }
+
+    private suspend fun commitServerAndCacheDelete(
+        book: BookItemDto,
+        restoreOnError: Boolean,
+        fallbackIndex: Int = 0,
+    ) {
+        val baseUrl = settingsState.value.serverUrl
+        api.deleteBook(baseUrl, book.bookId)
+            .onSuccess {
+                MediaCacheSingleton.evictBookAudio(kokoApp, book.bookId)
+                settingsRepo.clearBookPreferences(book.bookId)
+            }
+            .onFailure { err ->
+                if (restoreOnError) {
+                    _uiState.update { state ->
+                        val restored = state.books.filterNot { it.bookId == book.bookId }.toMutableList()
+                        restored.add(fallbackIndex.coerceIn(0, restored.size), book)
+                        state.copy(
+                            books = restored,
+                            errorMessage = "Could not delete \"${book.title}\": ${err.message}",
+                        )
+                    }
+                }
+            }
     }
 
     fun openBook(book: BookItemDto, autoPlay: Boolean = false) {
@@ -799,6 +970,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun updateReaderLineHeight(multiplier: Float) {
+        val rounded = (kotlin.math.round(multiplier * 20f) / 20f).coerceIn(1.25f, 2.10f)
+        viewModelScope.launch {
+            settingsRepo.setReaderLineHeightMultiplier(rounded)
+        }
+    }
+
+    fun updateReaderParagraphSpacing(spacingDp: Float) {
+        val rounded = kotlin.math.round(spacingDp).coerceIn(4f, 32f)
+        viewModelScope.launch {
+            settingsRepo.setReaderParagraphSpacingDp(rounded)
+        }
+    }
+
+    fun updateReaderThemeMode(mode: ReaderThemeMode) {
+        viewModelScope.launch {
+            settingsRepo.setReaderThemeMode(mode)
+        }
+    }
+
+    fun resetReaderAppearanceDefaults() {
+        viewModelScope.launch {
+            settingsRepo.resetReaderAppearanceDefaults()
+        }
+    }
+
     fun updateAmbientTrack(track: AmbientTrack) {
         viewModelScope.launch {
             settingsRepo.setAmbientTrack(track)
@@ -901,7 +1098,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun resolveCoverUrl(coverUrl: String?): String? =
         api.buildCoverUrl(settingsState.value.serverUrl, coverUrl)
 
+    fun resolveBookAssetUrl(bookId: String, assetPath: String): String =
+        api.buildBookAssetUrl(settingsState.value.serverUrl, bookId, assetPath)
+
+    fun resolvePdfPageRenderUrl(bookId: String, pageNum: Int, dpi: Int = 160): String =
+        api.buildPdfPageRenderUrl(settingsState.value.serverUrl, bookId, pageNum, dpi)
+
     override fun onCleared() {
+        // If the ViewModel is torn down while a deletion countdown is active, commit it cleanly.
+        pendingDeleteSession?.let { pending ->
+            pendingDeleteJob?.cancel()
+            pendingDeleteSession = null
+            cleanupScope.launch {
+                commitServerAndCacheDelete(pending.book, restoreOnError = false)
+            }
+        }
         stopKaraokePositionTicker()
         mediaController?.removeListener(playerListener)
         controllerFuture?.let { MediaController.releaseFuture(it) }

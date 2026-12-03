@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """KokoRead FastAPI backend package."""
 
 from __future__ import annotations

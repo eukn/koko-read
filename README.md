@@ -1,6 +1,6 @@
 # KokoRead (v1.1)
 
-**KokoRead** is a self-hosted EPUB audiobook & synchronized karaoke e-reader designed for private Tailscale networks. It pairs a **Fedora Linux Python FastAPI + SQLite (WAL) + Multi-Model Kokoro ONNX + FFmpeg Opus** backend (`port 8881`) with a native **Miuix Compose + AndroidX Media3** Android app featuring **Literata** book typography, real-time word-level karaoke highlighting, automatic offline audio caching, and a synchronized ambient sound mixer.
+**KokoRead** is a self-hosted **EPUB & PDF** audiobook & synchronized karaoke e-reader designed for private Tailscale networks, licensed under **GNU AGPL-3.0-or-later**. It pairs a **Fedora Linux Python FastAPI + SQLite (WAL) + PyMuPDF / EbookLib + Multi-Model Kokoro ONNX + FFmpeg Opus** backend (`port 8881`) with a native **Miuix Compose + AndroidX Media3** Android app featuring **Literata** book typography, contrast themes (`Auto`, `Light`, `Sepia`, `Tokyo Night`), hierarchical Table of Contents quick-jump, real-time word-level karaoke highlighting, automatic offline audio caching, optimistic deletion with 5-second Undo, and a synchronized ambient sound mixer.
 
 ---
 
@@ -8,13 +8,16 @@
 
 - **Backend (`server/`):**
   - **FastAPI + Uvicorn** bound to `0.0.0.0:8881` (chosen so KokoRead runs side-by-side with TuiTTS on `8880` without port conflicts).
-  - **SQLite (`WAL` mode)** storing parsed books, spine chapters, paragraph/heading structure (`paragraph_id`, `is_heading`), reading progress, and per-model audio durations (`duration_ms`).
-  - **Dynamic Multi-Model Kokoro ONNX Engine:** Automatically discovers every `*.onnx` model placed in `server/models/`, pairs each with its matching `voices-*.bin` archive, caches loaded ONNX sessions in memory by `model_id`, calibrates narration pacing (`TUITTS_SPEED_SCALE=0.88`), transcodes `24 kHz` speech into compact Ogg `.opus` files via `ffmpeg`, measures exact `duration_ms` via `ffprobe`, and pre-generates the next 3–5 sentences asynchronously in the background.
+  - **Unified EPUB + PDF Parser (`server/parsers/`):**
+    - **EPUB (`EbookLib` + `BeautifulSoup4`):** Extracts metadata, cover art, hierarchical TOC (`toc_level`), paragraph blocks (`paragraph_id`), multi-level headings (`is_heading`, `heading_level` `1..6`), and clean speakable sentences.
+    - **PDF (`PyMuPDF` + Geometric Line-Break Classifier):** Extracts metadata, rendered page-1 cover thumbnails, embedded PDF outline bookmarks (`toc_level`) or heading/section chapters, strips running headers/footers & margin page numbers, infers `heading_level` (`1..3`) from font-size ratios, and reassembles wrapped/hyphenated PDF lines into coherent paragraphs and sentences.
+  - **SQLite (`WAL` mode) & Full Deletion (`DELETE /books/{book_id}`):** Stores books, chapters, sentences, reading progress, and per-model audio durations, with cascading database and disk/cache cleanup on book deletion.
+  - **Dynamic Multi-Model Kokoro ONNX Engine:** Automatically discovers every `*.onnx` model placed in `server/models/`, pairs each with its matching `voices-*.bin` archive, calibrates narration pacing (`TUITTS_SPEED_SCALE=0.88`), transcodes `24 kHz` speech into compact Ogg `.opus` files via `ffmpeg`, measures exact `duration_ms` via `ffprobe`, and pre-generates the next 3–5 sentences asynchronously.
 - **Android Client (`app/`):**
   - **100% Miuix Compose UI** (`top.yukonga.miuix.kmp.*`, zero Material 3 dependencies) with `FontFamily.Default` for UI controls and bundled **Literata** (`Regular` & `Bold`) exclusively for book text.
-  - **AndroidX Media3 (`ExoPlayer` + `MediaSessionService` + 512 MB `SimpleCache`):** Gapless sentence-by-sentence chapter streaming with lock-screen/Bluetooth transport controls and automatic offline replay caching.
-  - **Secondary Ambient `ExoPlayer`:** Loops bundled `.opus` tracks (`Gentle Rain`, `Warm Brown Noise`, `Cozy Fireplace`) capped at `0%–50%` volume and paused/resumed automatically in lockstep with main narration.
-  - **Portable Tailscale Endpoint:** Defaults to `http://100.77.26.23:8881` (`BuildConfig.DEFAULT_SERVER_URL`) with instant runtime override persisted in **Jetpack DataStore**.
+  - **Reader Appearance & TOC Quick-Jump:** Adjustable **Contrast Theme** (`Auto`, `Light`, `Sepia`, `Tokyo Night`), **Literata Font Size** (`14–30 sp`), **Line Height** (`1.25x–2.10x`), and **Paragraph Spacing** (`4–32 dp`), plus indented **Table of Contents** search/jump sheet and continuous whole-book percentage progress.
+  - **Optimistic Delete + 5-Second Miuix Undo Bar:** Delete any `.epub` or `.pdf` from inside the Reader or Library; playback stops immediately and a floating Miuix **Undo** bar gives 5 seconds to restore before committing `DELETE /books/{book_id}` and evicting cached `.opus` clips from Media3 `SimpleCache`.
+  - **AndroidX Media3 (`ExoPlayer` + `MediaSessionService` + 512 MB `SimpleCache`) & Ambient Mixer:** Gapless sentence-by-sentence chapter streaming with offline caching and looped ambient tracks (`Gentle Rain`, `Warm Brown Noise`, `Cozy Fireplace`).
 
 ### Monorepo Directory Tree
 
@@ -22,6 +25,8 @@
 koko-read/
 ├── AGENTS.md                        # Root architecture & strict JSON/audio API contract
 ├── README.md                        # End-to-end setup, cloud APK build & usage guide
+├── LICENSE                          # GNU Affero General Public License v3.0 (AGPL-3.0-or-later)
+├── THIRD_PARTY_NOTICES.md           # Upstream copyright & license attributions
 ├── pytest.ini                       # Root pytest configuration
 ├── .github/
 │   └── workflows/
@@ -34,12 +39,14 @@ koko-read/
 │   ├── requirements.txt             # Python dependencies
 │   ├── models/                      # *.onnx & voices-*.bin files (gitignored)
 │   ├── parsers/
-│   │   └── epub_parser.py           # EPUB metadata, cover, paragraph_id & is_heading parser
+│   │   ├── common.py                # Shared models & CJK/Western sentence splitter
+│   │   ├── epub_parser.py           # EPUB metadata, cover, toc_level & heading_level parser
+│   │   └── pdf_parser.py            # PyMuPDF cover thumbnail, TOC & geometric paragraph parser
 │   ├── storage/                     # books/, covers/, cache/{book_id}/{model_id}/{voice}/ (gitignored)
 │   ├── tts/
 │   │   └── kokoro_engine.py         # Multi-model ONNX inference, ffmpeg Opus & async pre-gen
 │   └── tests/
-│       └── test_server.py           # End-to-end pytest suite
+│       └── test_server.py           # End-to-end pytest suite (EPUB, PDF, Delete, Multi-Model TTS)
 └── app/                             # Native Android client (Kotlin + Miuix Compose + Media3)
     ├── AGENTS.md                    # Android UI, typography, Media3 & CI rules
     ├── gradle.properties            # DEFAULT_SERVER_URL=http://100.77.26.23:8881
@@ -65,8 +72,6 @@ koko-read/
 
 ### Prerequisites (Fedora Linux)
 
-Ensure Python 3.12+ and FFmpeg (`ffmpeg` + `ffprobe`) are installed:
-
 ```bash
 sudo dnf install -y python3.12 ffmpeg
 ```
@@ -78,45 +83,6 @@ cd ~/kokoread_workflow/koko-read/server
 /usr/bin/python3.12 -m venv .venv
 ./.venv/bin/pip install -r requirements.txt
 ```
-
-### Adding & Managing Multiple Kokoro ONNX Models (`server/models/`)
-
-KokoRead automatically discovers **every** `*.onnx` file placed in `server/models/` and pairs it with its matching `voices-*.bin` archive—no code changes required:
-
-- `kokoro-v1.1.onnx` -> `voices-v1.1.bin`
-- `kokoro-v1.1-zh.onnx` -> `voices-v1.1-zh.bin`
-- `kokoro-v1.0.onnx` -> `voices-v1.0.bin`
-- Quantized variants (e.g., `kokoro-v1.0.int8.onnx` or `kokoro-v1.1-zh.fp16.onnx`) automatically pair with their base version's `voices-*.bin` file (falling back to any available `voices-*.bin` if an exact match is absent).
-
-Download official Kokoro v1.1 and v1.0 models into `server/models/`:
-
-```bash
-mkdir -p ~/kokoread_workflow/koko-read/server/models
-cd ~/kokoread_workflow/koko-read/server/models
-
-# Kokoro v1.1 (Multilingual / English + Mandarin)
-curl -fLO https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/kokoro-v1.1-zh.onnx
-curl -fLO https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.1-zh.bin
-
-# Kokoro v1.0 (54 English & international voices)
-curl -fLO https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx
-curl -fLO https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin
-```
-
-### Environment Variables
-
-| Variable | Default | Description |
-| :--- | :--- | :--- |
-| `KOKOREAD_HOST` | `0.0.0.0` | Network interface bind address |
-| `KOKOREAD_PORT` | `8881` | HTTP listen port (`8881` avoids TuiTTS on `8880`) |
-| `TUITTS_SPEED_SCALE` | `0.88` | Natural audiobook speed multiplier (`clamp(speed * scale, 0.5, 2.0)`) |
-| `KOKOREAD_PREGEN_COUNT` | `4` | Upcoming sentences (`3..5`) pre-generated asynchronously per request |
-| `KOKOREAD_MODELS_DIR` | `server/models` | Directory scanned for `*.onnx` and `voices-*.bin` files |
-| `KOKOREAD_DEFAULT_MODEL` | *(auto)* | Preferred default `model_id` (defaults to `kokoro-v1.1` / first model) |
-| `KOKOREAD_DEFAULT_VOICE` | `af_maple` | Preferred default voice ID (falls back automatically per model) |
-| `KOKORO_MODEL_PATH` | `models/kokoro-v1.1.onnx` | Explicit primary ONNX model path override |
-| `KOKORO_VOICES_PATH` | `models/voices-v1.1.bin` | Explicit primary voices `.bin` path override |
-| `KOKOREAD_STORAGE_DIR` | `server/storage` | Root directory for `books/`, `covers/`, `cache/`, and SQLite DB |
 
 ### Running, Testing & Verifying the Server
 
@@ -130,103 +96,23 @@ cd ~/kokoread_workflow/koko-read/server
 ./.venv/bin/uvicorn main:app --host 0.0.0.0 --port 8881
 ```
 
-In a second terminal, verify live endpoints with `curl`:
-
-```bash
-curl -s http://127.0.0.1:8881/health
-curl -s http://127.0.0.1:8881/models
-curl -s "http://127.0.0.1:8881/voices?model=kokoro-v1.0"
-```
-
-### Optional: Fedora `systemd` User Service
-
-To keep KokoRead running automatically in the background on Fedora:
-
-```bash
-mkdir -p ~/.config/systemd/user
-cat << 'EOF' > ~/.config/systemd/user/kokoread.service
-[Unit]
-Description=KokoRead Multi-Model Audiobook & Karaoke Server (Port 8881)
-After=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory=%h/kokoread_workflow/koko-read/server
-Environment="KOKOREAD_PORT=8881"
-Environment="TUITTS_SPEED_SCALE=0.88"
-Environment="KOKOREAD_PREGEN_COUNT=4"
-ExecStart=%h/kokoread_workflow/koko-read/server/.venv/bin/uvicorn main:app --host 0.0.0.0 --port 8881
-Restart=on-failure
-RestartSec=3
-
-[Install]
-WantedBy=default.target
-EOF
-
-systemctl --user daemon-reload
-systemctl --user enable --now kokoread.service
-loginctl enable-linger "$USER"
-
-# View live server logs anytime:
-journalctl --user -u kokoread.service -f
-```
-
 ---
 
 ## 3. Cloud APK Build Workflow (GitHub Actions — Trigger to Install)
 
-Heavy Android Gradle builds run in the cloud via `.github/workflows/android-build.yml` rather than locally on Fedora.
+Heavy Android Gradle builds run in the cloud via `.github/workflows/android-build.yml` rather than locally on Fedora:
 
-1. **Push to GitHub (Automatic Trigger):**
-   ```bash
-   cd ~/kokoread_workflow/koko-read
-   git remote add origin <your-github-repo-url>   # if not yet added
-   git push -u origin main
-   ```
-   Every `push` automatically starts the **Android Debug APK** workflow.
-2. **Manual Trigger (`workflow_dispatch`):**
-   - Open your repository on GitHub -> click the **Actions** tab.
-   - Select **Android Debug APK** in the left sidebar -> click **Run workflow** -> **Run workflow**.
-3. **Download & Install the APK:**
-   - Once the workflow run turns green, scroll to the **Artifacts** section at the bottom of the run summary page.
-   - Download **`kokoread-app-debug-apk`** and unzip it to get `app-debug.apk`.
-   - Copy `app-debug.apk` to your Android phone and tap to install, or install over USB/wireless ADB:
-     ```bash
-     adb install -r app-debug.apk
-     ```
+1. Push to GitHub (`git push -u origin main`) or trigger **Android Debug APK** via `workflow_dispatch`.
+2. Download the **`kokoread-app-debug-apk`** artifact (`app-debug.apk`) and install via `adb install -r app-debug.apk`.
 
 ---
 
-## 4. Tailscale Networking & Android App Usage Guide
+## 4. Daily Reading & Listening Workflow
 
-### Connecting Over Tailscale
-
-1. Ensure both your Fedora machine and Android phone are signed into the same **Tailscale** tailnet:
-   ```bash
-   # On Fedora: check your Tailscale 100.x.y.z IPv4 address
-   tailscale ip -4
-   ```
-   If `firewalld` is active on Fedora, trust the `tailscale0` interface so your phone can reach port `8881`:
-   ```bash
-   sudo firewall-cmd --zone=trusted --add-interface=tailscale0 --permanent
-   sudo firewall-cmd --reload
-   ```
-2. Open **KokoRead** on Android and go to the **Settings** tab:
-   - The compiled default URL is `http://100.77.26.23:8881`.
-   - If your Fedora host uses a different Tailscale IP or port, edit the **Server URL** field, tap **Test /health** to confirm connectivity and view discovered ONNX models, then tap **Save**. The URL is persisted in Jetpack DataStore immediately—no APK rebuild needed.
-
-### Daily Reading & Listening Workflow
-
-- **Import EPUB Books:** In the **Library** tab, tap the **`+`** button in the top bar (or **Import EPUB Book**) and pick any `.epub` file from Android storage. The server extracts cover art, chapters, headings, and clean sentences automatically.
-- **Literata Typography & Karaoke Sync:** Tap a book to open the **Reader**:
-  - Chapter headings (`is_heading == true`) render larger in **Literata Bold**, and clean vertical spacing separates paragraphs whenever `paragraph_id` increments.
-  - Tap **Play** to stream narration; the active sentence highlights with smooth auto-scroll while individual words highlight in real time using `ExoPlayer.currentPosition` and exact server `duration_ms`.
-  - Tap **any sentence** on the page to jump narration directly to that line.
-- **Switch ONNX Models & Voices:** Tap the music/mixer button in the top-right (or the `<model> · <voice>` pill in the player bar) to open the Miuix **Model, Voice & Ambient Mixer** sheet:
-  - Choose any discovered **Kokoro ONNX Model** (`GET /models`) and any **Voice** belonging to that model. Selections are saved per book and synced to the server.
-  - Adjust **Narration Speed** (`0.60x–1.80x`) and **Literata Font Size** (`15–28 sp`).
-- **Offline Auto-Caching:** Streamed `.opus` sentences are cached automatically on disk by Media3 `SimpleCache` (up to 512 MB LRU) for instant offline replay.
-- **Ambient Sound Mixer:** Select `Gentle Rain`, `Warm Brown Noise`, or `Cozy Fireplace` and adjust the independent **Ambient Volume (`0%–50%`)** slider—ambient audio loops seamlessly and pauses/resumes automatically whenever narration pauses or resumes.
+- **Import EPUB & PDF Books:** In the **Library** tab, tap **`+`** (or **Import Book (.epub / .pdf)**) and pick any `.epub` or `.pdf` document. Format badges (`EPUB` / `PDF`), cover thumbnails, and whole-book reading percentages appear automatically on each library card.
+- **Reader Appearance & Contrast Themes:** Tap the **Theme (`Aa`)** icon in the Reader top bar to switch between **Auto**, **Light**, **Sepia**, and **Tokyo Night**, and adjust **Literata Font Size** (`14–30 sp`), **Line Height** (`1.25x–2.10x`), and **Paragraph Spacing** (`4–32 dp`).
+- **Hierarchical TOC & Progress:** Tap the **Contents** icon (or the `Ch X/Y · Sent A/B · Z%` footer readout) to search and jump across nested chapters and subsections.
+- **Delete with 5-Second Undo:** Tap the **Delete** icon in the Reader top bar (or on any Library card) to immediately stop playback and return to the Library with a 5-second Miuix **Undo** bar before server and cache deletion commits.
 
 ---
 
@@ -235,18 +121,20 @@ Heavy Android Gradle builds run in the cloud via `.github/workflows/android-buil
 | Method & Path | Query / Body Parameters | Description |
 | :--- | :--- | :--- |
 | `GET /health` | — | Returns `{"status": "ok", "models_loaded": bool}`. |
-| `GET /models` | — | Lists all discovered `*.onnx` models (`id`, `filename`, `voices_file`, `voice_count`, `voices`) and `default_model`. |
-| `GET /voices` | `?model=<model_id\|all>` *(optional)* | Lists voice IDs and `default_voice` for the specified model (or default model). |
-| `POST /books/upload` | `multipart/form-data` (`file`: `*.epub`) | Uploads & parses `.epub` metadata, cover image, chapters, `paragraph_id`, and `is_heading`. |
-| `GET /books` | — | Lists all uploaded books with chapter summaries and last synced `{chapter_idx, sentence_idx, model, voice, speed}` progress. |
-| `GET /books/{book_id}/cover` | — | Streams the extracted book cover image (`image/png`, `image/jpeg`, `image/webp`, `image/gif`). |
-| `GET /books/{book_id}/chapters/{chapter_idx}` | `?model=...&voice=...` *(optional)* | Returns chapter sentences with `sentence_idx`, `paragraph_id`, `is_heading`, `text`, and `duration_ms`. |
-| `GET /audio/{book_id}/{chapter_idx}/{sentence_idx}` | `?model=...&voice=...&speed=1.0` | Streams model-cached `.opus` audio (`audio/ogg`, `X-Audio-Duration-Ms`, `X-Audio-Model`) & pre-generates next 3–5 sentences. |
+| `GET /models` | — | Lists all discovered `*.onnx` models and `default_model`. |
+| `GET /voices` | `?model=<model_id\|all>` *(optional)* | Lists voice IDs and `default_voice` for the specified model. |
+| `POST /books/upload` | `multipart/form-data` (`file`: `*.epub` or `*.pdf`) | Uploads & parses `.epub` or `.pdf` metadata, cover/thumbnail, `toc_level`, `paragraph_id`, `is_heading`, and `heading_level`. |
+| `GET /books` | — | Lists all uploaded books with `format`, `chapters` (`toc_level`), and synced `progress`. |
+| `DELETE /books/{book_id}` | — | Deletes book from SQLite (`books`, `chapters`, `sentences`, `progress`, `audio_cache`) and removes source, cover, and `.opus` cache files. |
+| `GET /books/{book_id}/cover` | — | Streams the extracted cover image or rendered page-1 PDF thumbnail. |
+| `GET /books/{book_id}/assets/{asset_path}` | — | Streams extracted inline EPUB chapter illustrations safely. |
+| `GET /books/{book_id}/pages/{page_num}/render` | `?dpi=160` *(optional)* | Renders & caches original 1-based PDF page PNGs for diagrams, tables & equations. |
+| `GET /books/{book_id}/chapters/{chapter_idx}` | `?model=...&voice=...` *(optional)* | Returns chapter sentences with `paragraph_id`, `is_heading`, `heading_level`, `is_blockquote`, `spans` (`bold`/`italic`), `image_asset`, `page_num`, `text`, and `duration_ms`. |
+| `GET /audio/{book_id}/{chapter_idx}/{sentence_idx}` | `?model=...&voice=...&speed=1.0` | Streams model-cached `.opus` audio (`audio/ogg`, `X-Audio-Duration-Ms`) & pre-generates next 3–5 sentences. |
 | `POST /progress` | JSON `{book_id, chapter_idx, sentence_idx, model?, voice?, speed?}` | Upserts reading/listening progress for a book. |
 
 ---
 
-## 6. License
+## 6. License & Attributions
 
-Licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) for full terms and conditions.
-
+Licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)**. See [LICENSE](LICENSE) for full license text and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream copyright and license attributions.

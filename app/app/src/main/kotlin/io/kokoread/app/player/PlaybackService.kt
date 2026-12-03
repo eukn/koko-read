@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 package io.kokoread.app.player
 
 import android.app.PendingIntent

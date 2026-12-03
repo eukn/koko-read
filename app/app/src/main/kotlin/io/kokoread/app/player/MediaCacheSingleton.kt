@@ -1,6 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 package io.kokoread.app.player
 
 import android.content.Context
+import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
@@ -10,6 +12,8 @@ import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import java.io.File
 
@@ -41,5 +45,26 @@ object MediaCacheSingleton {
             .setCache(getCache(appCtx))
             .setUpstreamDataSourceFactory(upstreamDefault)
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+    }
+
+    /**
+     * Evicts all cached `.opus` audio resources belonging to [bookId] from Media3 [SimpleCache].
+     */
+    suspend fun evictBookAudio(context: Context, bookId: String): Int = withContext(Dispatchers.IO) {
+        if (bookId.isBlank()) return@withContext 0
+        val cache = getCache(context.applicationContext)
+        val rawMarker = "/audio/$bookId/"
+        val encodedMarker = "/audio/${Uri.encode(bookId)}/"
+        val matchingKeys = cache.keys.toList().filter { key ->
+            key.contains(rawMarker) || key.contains(encodedMarker)
+        }
+        var removed = 0
+        for (key in matchingKeys) {
+            runCatching {
+                cache.removeResource(key)
+                removed += 1
+            }
+        }
+        removed
     }
 }

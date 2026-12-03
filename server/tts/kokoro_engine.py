@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Multi-model Kokoro ONNX synthesis, speed calibration, ffmpeg Opus caching, and pre-generation."""
 
 from __future__ import annotations
@@ -691,7 +692,7 @@ class KokoroTTSEngine:
         generated = 0
         async with self._pregen_semaphore:
             for row in upcoming:
-                if self._closed:
+                if self._closed or self.db.get_book(book_id) is None:
                     break
                 try:
                     await self.ensure_sentence_audio(
